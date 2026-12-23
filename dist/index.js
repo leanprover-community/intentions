@@ -33703,7 +33703,84 @@ async function casSetStatus(octokit, ctx, owner, repo, num, seen, targetOptionId
     return true;
 }
 
+;// CONCATENATED MODULE: ./src/github/retry.ts
+
+/** GitHub's wording for an internal GraphQL failure, returned with HTTP 200 and an `errors` array. */
+const GRAPHQL_INTERNAL = /something went wrong while executing your query/i;
+/** Delays before each retry, in milliseconds. Three retries span about 14 seconds. */
+const DELAYS_MS = [2000, 4000, 8000];
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** True for a GitHub-side failure that says nothing about the request itself. */
+function isTransient(status, errors) {
+    if (status !== undefined && status >= 500)
+        return true;
+    return (errors ?? []).some((e) => GRAPHQL_INTERNAL.test(e.message ?? ''));
+}
+/**
+ * Retry requests that fail on GitHub's side: HTTP 5xx, and GraphQL responses carrying GitHub's
+ * "Something went wrong while executing your query". Everything else (4xx, validation errors,
+ * permission errors) is passed through at once.
+ *
+ * Every write the bot makes is idempotent (set a field, add an item or an assignee, rewrite a PR
+ * body) except creating a comment, which a retry after a lost response could post twice; comments
+ * are therefore not retried.
+ */
+function retryTransient(octokit, delaysMs = DELAYS_MS) {
+    octokit.hook.wrap('request', async (request, options) => {
+        const isComment = options.method === 'POST' && /\/issues\/\{?[^/]+\}?\/comments$/.test(options.url);
+        for (let attempt = 0;; attempt++) {
+            const lastAttempt = isComment || attempt >= delaysMs.length;
+            let status;
+            try {
+                const res = await request(options);
+                const errors = res.data?.errors;
+                if (lastAttempt || !isTransient(undefined, errors))
+                    return res;
+            }
+            catch (err) {
+                status = err.status;
+                if (lastAttempt || !isTransient(status, undefined))
+                    throw err;
+            }
+            const delay = delaysMs[attempt] ?? 0;
+            core.warning(`GitHub returned a transient error (${status ?? 'GraphQL internal error'}) for ${options.method} ${options.url}; retrying in ${delay / 1000}s (retry ${attempt + 1} of ${delaysMs.length}).`);
+            await sleep(delay);
+        }
+    });
+    return octokit;
+}
+
+;// CONCATENATED MODULE: ./src/commands/failure.ts
+
+
+/** The reply posted when a command fails part-way, so the commenter knows to try again. */
+function failureReply(deps) {
+    return `@${deps.actor} I ran into an error while handling this command, so it may not have taken effect. Please post the same comment again.${maintainerCc(deps.cfg)}`;
+}
+/**
+ * Run a command, and if it throws, reply on the issue before rethrowing. A command that fails
+ * after its retries would otherwise end in a red run that nobody watches, while the commenter
+ * waits for a reply that never comes. The reply is best effort: if it cannot be posted either,
+ * the original error is still the one reported.
+ */
+async function withFailureReply(deps, run) {
+    try {
+        await run();
+    }
+    catch (err) {
+        try {
+            await comment(deps.repoOctokit, deps.owner, deps.repo, deps.issueNumber, failureReply(deps));
+        }
+        catch {
+            // The reply is a courtesy; the run still fails with the original error below.
+        }
+        throw err;
+    }
+}
+
 ;// CONCATENATED MODULE: ./src/index.ts
+
+
 
 
 
@@ -33719,10 +33796,10 @@ async function casSetStatus(octokit, ctx, owner, repo, num, seen, targetOptionId
 
 async function main() {
     const cfg = readConfig();
-    const octokit = (0,github.getOctokit)(cfg.token);
+    const octokit = retryTransient((0,github.getOctokit)(cfg.token));
     // Separate client for Issue/PR REST + repo-level GraphQL reads, so those run on repo-token
     // (the workflow GITHUB_TOKEN) rather than the Projects PAT. Same client when repo-token is unset.
-    const repoOctokit = (0,github.getOctokit)(cfg.repoToken);
+    const repoOctokit = retryTransient((0,github.getOctokit)(cfg.repoToken));
     const { owner, repo } = github.context.repo;
     // Resolve the board + fields. This is also our read-side permission probe: if the token
     // cannot see the project, we fail here with a clear message rather than deep in a mutation.
@@ -33775,6 +33852,10 @@ async function main() {
         issueNumber: issue.number,
         actor: comment.user.login,
     };
+    await withFailureReply(deps, () => runCommand(deps, command));
+}
+async function runCommand(deps, command) {
+    const { cfg } = deps;
     switch (command.kind) {
         case 'claim':
             await handleClaim(deps, command.expiryArg, command.note);
