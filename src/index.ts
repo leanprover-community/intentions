@@ -1,7 +1,7 @@
 import * as core from '@actions/core'
 import { context, getOctokit } from '@actions/github'
 import { readConfig, expiryEnabled } from './config.js'
-import { parseCommand } from './command.js'
+import { parseCommand, type Command } from './command.js'
 import { resolveProjectId, loadFields, type ProjectContext } from './github/projects.js'
 import { type Deps } from './commands/deps.js'
 import { handleClaim } from './commands/claim.js'
@@ -12,13 +12,15 @@ import { handleWithdraw } from './commands/withdraw.js'
 import { handleStatus } from './commands/status.js'
 import { runSweep } from './sweep.js'
 import { runLifecycle } from './lifecycle.js'
+import { retryTransient } from './github/retry.js'
+import { withFailureReply } from './commands/failure.js'
 
 async function main(): Promise<void> {
   const cfg = readConfig()
-  const octokit = getOctokit(cfg.token)
+  const octokit = retryTransient(getOctokit(cfg.token))
   // Separate client for Issue/PR REST + repo-level GraphQL reads, so those run on repo-token
   // (the workflow GITHUB_TOKEN) rather than the Projects PAT. Same client when repo-token is unset.
-  const repoOctokit = getOctokit(cfg.repoToken)
+  const repoOctokit = retryTransient(getOctokit(cfg.repoToken))
   const { owner, repo } = context.repo
 
   // Resolve the board + fields. This is also our read-side permission probe: if the token
@@ -82,6 +84,11 @@ async function main(): Promise<void> {
     actor: comment.user.login,
   }
 
+  await withFailureReply(deps, () => runCommand(deps, command))
+}
+
+async function runCommand(deps: Deps, command: Command): Promise<void> {
+  const { cfg } = deps
   switch (command.kind) {
     case 'claim':
       await handleClaim(deps, command.expiryArg, command.note)
